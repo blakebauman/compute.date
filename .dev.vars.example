@@ -1,0 +1,3 @@
+# Copy to .dev.vars for `wrangler dev`. In production use `wrangler secret put`.
+SCHEDULER_TOKEN=replace-with-a-long-random-string
+SIGNING_SECRET=replace-with-another-long-random-string

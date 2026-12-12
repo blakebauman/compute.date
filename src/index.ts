@@ -1,18 +1,38 @@
 /**
- * Welcome to Cloudflare Workers! This is your first worker.
+ * compute.date Worker entry point.
  *
- * - Run `npm run dev` in your terminal to start a development server
- * - Open a browser tab at http://localhost:8787/ to see your worker in action
- * - Run `npm run deploy` to publish your worker
+ *   /mcp              Model Context Protocol endpoint (stateless Streamable HTTP)
+ *   /schedules[/:id]  scheduled webhooks (bearer token required)
+ *   /<expression>     date math as a URL
  *
- * Bind resources to your worker in `wrangler.jsonc`. After adding bindings, a type definition for the
- * `Env` object can be regenerated with `npm run cf-typegen`.
- *
- * Learn more at https://developers.cloudflare.com/workers/
+ * The cron trigger runs the schedule watchdog, a no-op unless SCHEDULE_REDUNDANCY=on.
  */
+import type { AppEnv } from './env';
+import { handleComputeRequest } from './http/handler';
+import { createMcpEndpoint } from './mcp';
+import { handleScheduleRequest } from './schedule/api';
+import { runWatchdog } from './schedule/service';
+
+export { ScheduledWebhook } from './schedule/object';
+
+// Bindings are stable for the life of an isolate, so the MCP handler is built once.
+let mcpEndpoint: ((request: Request) => Promise<Response>) | undefined;
 
 export default {
-	async fetch(request, env, ctx): Promise<Response> {
-		return new Response("Hello World!");
+	async fetch(request, env): Promise<Response> {
+		const url = new URL(request.url);
+
+		if (url.pathname === '/mcp') {
+			mcpEndpoint ??= createMcpEndpoint(env);
+			return mcpEndpoint(request);
+		}
+		if (url.pathname === '/schedules' || url.pathname.startsWith('/schedules/')) {
+			return handleScheduleRequest(request, env, url);
+		}
+		return handleComputeRequest(request);
 	},
-} satisfies ExportedHandler<Env>;
+
+	async scheduled(_controller, env): Promise<void> {
+		await runWatchdog(env);
+	},
+} satisfies ExportedHandler<AppEnv>;
