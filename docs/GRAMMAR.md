@@ -96,15 +96,18 @@ record for years before the current rules existed.
 
 `a..b` is the duration from `a` to `b`, negative when `b` is earlier.
 
-- **Both ends are dates:** a calendar duration in years, months, and days, such that
-  `a + years + months + days = b`. The result also has `totalDays` and `businessDays`, the
+- **Both ends are dates in the same zone:** a calendar duration in years, months, and days, such
+  that `a + years + months + days = b`. The result also has `totalDays` and `businessDays`, the
   business days in the half-open interval `[a, b)`.
-- **Either end is a date-time:** exact elapsed time, where one day is exactly 24 hours. A date
-  end means midnight in its zone.
+- **Either end is a date-time, or the dates are in different zones:** exact elapsed time, where
+  one day is exactly 24 hours. A date end means midnight in its zone, so
+  `today..tomorrow@Pacific/Kiritimati` is the time between those two midnights.
 
 ## Limits
 
-Years 1583 to 9999 (the proleptic Gregorian calendar is avoided). Seconds are the smallest unit.
+Years 1583 to 9999 (the proleptic Gregorian calendar is avoided), checked against the date as
+shown: `1583-01-01T00:00@Asia/Tokyo` is valid, and a result that would display outside those
+years is a range error. Seconds are the smallest unit.
 Leap seconds are not modelled, as in POSIX time.
 
 ## Errors

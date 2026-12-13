@@ -8,14 +8,38 @@
 	"compatibility_date": "2026-12-08",
 	"routes": [{ "pattern": "compute.date", "custom_domain": true }],
 	"durable_objects": {
-		"bindings": [{ "name": "SCHEDULES", "class_name": "ScheduledWebhook" }]
+		"bindings": [
+			{ "name": "SCHEDULES", "class_name": "ScheduledWebhook" },
+			{ "name": "QUOTAS", "class_name": "ScheduleQuota" }
+		]
 	},
-	"migrations": [{ "tag": "v1", "new_sqlite_classes": ["ScheduledWebhook"] }],
+	"migrations": [
+		{ "tag": "v1", "new_sqlite_classes": ["ScheduledWebhook"] },
+		{ "tag": "v2", "new_sqlite_classes": ["ScheduleQuota"] }
+	],
+	// Per-location request limits. Remove a binding to turn that limit off.
+	"ratelimits": [
+		// The URL API and unauthenticated MCP, per client IP.
+		{ "name": "RATE_LIMIT_PUBLIC", "namespace_id": "1001", "simple": { "limit": 300, "period": 60 } },
+		// Scheduling (REST and MCP), per API key.
+		{ "name": "RATE_LIMIT_SCHEDULER", "namespace_id": "1002", "simple": { "limit": 120, "period": 60 } }
+	],
+	// Structured events (deliveries, retries, rate limits, auth failures) for querying with the SQL API.
+	"analytics_engine_datasets": [{ "binding": "METRICS", "dataset": "compute_date" }],
 	"triggers": { "crons": ["*/5 * * * *"] },
-	"vars": { "SCHEDULE_REDUNDANCY": "off" },
+	"vars": {
+		"SCHEDULE_REDUNDANCY": "off",
+		"MAX_PENDING_SCHEDULES": "1000",
+		"WEBHOOK_DNS_CHECK": "on"
+		// "MCP_ALLOWED_ORIGINS": "https://app.example.com"
+	},
 	"observability": { "enabled": true },
 	"upload_source_maps": true
-	// Secrets (set with `wrangler secret put`): SCHEDULER_TOKEN, SIGNING_SECRET
+	// A CPU ceiling per request. Requires the Workers Paid plan (Standard usage model); free-plan deploys reject it.
+	// "limits": { "cpu_ms": 500 },
+	//
+	// Secrets (set with `wrangler secret put`): SIGNING_SECRET, and SCHEDULER_TOKEN and/or SCHEDULER_KEYS.
+	// Optional: SIGNING_SECRET_PREVIOUS while rotating the signing secret.
 	//
 	// To turn on schedule redundancy, set SCHEDULE_REDUNDANCY to "on" and add the index database
 	// (see the README):

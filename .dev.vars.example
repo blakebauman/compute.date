@@ -1,3 +1,7 @@
 # Copy to .dev.vars for `wrangler dev`. In production use `wrangler secret put`.
 SCHEDULER_TOKEN=replace-with-a-long-random-string
 SIGNING_SECRET=replace-with-another-long-random-string
+# Optional: scoped, hashed keys (see "API keys" in the README).
+# SCHEDULER_KEYS=[{"id":"local","sha256":"<hex sha256 of the key>","scopes":["schedule:read","schedule:write"]}]
+# Optional, while rotating the signing secret:
+# SIGNING_SECRET_PREVIOUS=

@@ -12,7 +12,24 @@ export class ScheduleError extends Error {
   }
 }
 
-const BLOCKED_SUFFIXES = ['.local', '.localhost', '.internal', '.lan', '.home.arpa', '.test', '.invalid', '.example'];
+/** Special-use and conventionally private name suffixes (RFC 6761, RFC 6762, RFC 8375, RFC 9476, and common LAN names). */
+const BLOCKED_SUFFIXES = [
+  '.localhost',
+  '.local',
+  '.localdomain',
+  '.internal',
+  '.intranet',
+  '.private',
+  '.corp',
+  '.home',
+  '.lan',
+  '.arpa',
+  '.test',
+  '.invalid',
+  '.example',
+  '.onion',
+  '.alt',
+];
 
 /** Returns the normalized URL, or throws a 400 `ScheduleError`. */
 export function validateTarget(input: string): string {
@@ -22,7 +39,8 @@ export function validateTarget(input: string): string {
   } catch {
     throw new ScheduleError(400, 'url must be an absolute URL');
   }
-  const host = url.hostname.toLowerCase();
+  // A trailing dot names the same host ("localhost." is localhost), so strip it before any check.
+  const host = url.hostname.toLowerCase().replace(/\.+$/, '');
 
   if (url.protocol !== 'https:') throw new ScheduleError(400, 'url must use https');
   if (url.username !== '' || url.password !== '') throw new ScheduleError(400, 'url must not contain credentials');
@@ -34,6 +52,7 @@ export function validateTarget(input: string): string {
   if (!host.includes('.') || host === 'localhost' || BLOCKED_SUFFIXES.some((suffix) => host.endsWith(suffix))) {
     throw new ScheduleError(400, 'url must use a public host name');
   }
+  url.hostname = host;
   url.hash = '';
   return url.toString();
 }

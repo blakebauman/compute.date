@@ -11,6 +11,7 @@ import {
   SECONDS_PER_DAY,
   addDays,
   addMonths,
+  assertInRange,
   calendarDiff,
   compareDates,
   dayOfYear,
@@ -77,7 +78,7 @@ export interface DurationResult {
   readonly basis: 'calendar' | 'exact';
   readonly totalDays: number;
   readonly totalSeconds: number;
-  /** Business days in [start, end); null for exact or very long ranges. */
+  /** Business days in [start, end); null when the range is exact (has a time of day). */
   readonly businessDays: number | null;
   readonly calendar: string;
   readonly humanized: string;
@@ -87,15 +88,16 @@ export type Result = DateResult | DateTimeResult | DurationResult;
 
 const WEEKDAY_NAMES = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'] as const;
 const MAX_BUSINESS_DAY_STEPS = 100_000;
-const MAX_BUSINESS_DAY_SPAN = 366 * 100;
 
 const MIN_EPOCH_SECONDS = toEpochDay({ year: MIN_YEAR, month: 1, day: 1 }) * SECONDS_PER_DAY;
 const MAX_EPOCH_SECONDS = (toEpochDay({ year: MAX_YEAR, month: 12, day: 31 }) + 1) * SECONDS_PER_DAY - 1;
-// Zone offsets never exceed a day, so this margin keeps local fields in range too.
-const EPOCH_MARGIN = SECONDS_PER_DAY;
+// Zone offsets never exceed a day, so instants within a day of the supported
+// years can still be shown inside them in some zone. Whether the shown date is
+// in range is checked when it is displayed (see `describeValue`).
+const EPOCH_SLACK = SECONDS_PER_DAY;
 
 function instant(epochSeconds: number, zone: string): Value {
-  if (epochSeconds < MIN_EPOCH_SECONDS + EPOCH_MARGIN || epochSeconds > MAX_EPOCH_SECONDS - EPOCH_MARGIN) {
+  if (epochSeconds < MIN_EPOCH_SECONDS - EPOCH_SLACK || epochSeconds > MAX_EPOCH_SECONDS + EPOCH_SLACK) {
     throw new ComputeError('range', `result is outside the supported years ${MIN_YEAR}-${MAX_YEAR}`);
   }
   return { kind: 'dateTime', epochSeconds, zone };
@@ -207,6 +209,7 @@ function describeValue(value: Value, context: EvaluationContext): DateResult | D
   }
   const zone = context.outputZone ?? value.zone;
   const local = formatLocal(value.epochSeconds, zone);
+  assertInRange(local.date);
   return {
     kind: 'dateTime',
     value: local.text,
@@ -244,20 +247,22 @@ function describeRange(start: Value, end: Value, context: EvaluationContext): Du
   const describe = (value: Value): string => describeValue(value, context).value;
   const shared = { kind: 'duration', start: describe(start), end: describe(end), calendar: context.calendar.id } as const;
 
-  if (start.kind === 'date' && end.kind === 'date') {
+  // Calendar arithmetic only makes sense when both dates are read in one zone;
+  // otherwise they are different instants and the exact elapsed time is used.
+  if (start.kind === 'date' && end.kind === 'date' && start.zone === end.zone) {
     const negative = compareDates(start.date, end.date) > 0;
     const [from, to] = negative ? [end.date, start.date] : [start.date, end.date];
     const diff = calendarDiff(from, to);
     const span = toEpochDay(to) - toEpochDay(from);
     const sign = negative ? -1 : 1;
-    const business = span <= MAX_BUSINESS_DAY_SPAN ? countBusinessDays(context.calendar, from, to) : null;
+    const business = countBusinessDays(context.calendar, from, to);
     return {
       ...shared,
       value: isoDuration([[diff.years, 'Y'], [diff.months, 'M'], [diff.days, 'D']], 3, negative),
       basis: 'calendar',
       totalDays: sign * span,
       totalSeconds: sign * span * SECONDS_PER_DAY,
-      businessDays: business === null ? null : sign * business,
+      businessDays: sign * business,
       humanized: humanize([[diff.years, 'year'], [diff.months, 'month'], [diff.days, 'day']], negative),
     };
   }

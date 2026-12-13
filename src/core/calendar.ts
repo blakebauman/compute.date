@@ -2,7 +2,7 @@
  * Business-day calendars. A calendar only answers "is this date a holiday?";
  * weekends (Saturday/Sunday) are always non-business days.
  */
-import { type PlainDate, addDays, fromEpochDay, isoWeekday, toEpochDay } from './civil';
+import { type PlainDate, assertInRange, fromEpochDay, isoWeekday, toEpochDay } from './civil';
 import { ComputeError } from './errors';
 
 export interface BusinessCalendar {
@@ -10,6 +10,8 @@ export interface BusinessCalendar {
   readonly name: string;
   /** Name of the holiday observed on `date`, if any. */
   holidayName(date: PlainDate): string | undefined;
+  /** Epoch days of the holidays observed in `year` that fall on a weekday. */
+  weekdayHolidays(year: number): readonly number[];
 }
 
 const MONDAY = 1;
@@ -68,24 +70,28 @@ function usFederalHolidays(year: number): Map<number, string> {
 }
 
 function ruleCalendar(id: string, name: string, rules: (year: number) => Map<number, string>): BusinessCalendar {
-  const byYear = new Map<number, Map<number, string>>();
+  const byYear = new Map<number, { names: Map<number, string>; weekdays: readonly number[] }>();
+  const forYear = (year: number) => {
+    let entry = byYear.get(year);
+    if (!entry) {
+      const names = rules(year);
+      const weekdays = [...names.keys()].filter((day) => weekdayOfEpochDay(day) < SATURDAY);
+      entry = { names, weekdays };
+      byYear.set(year, entry);
+    }
+    return entry;
+  };
   return {
     id,
     name,
-    holidayName(date) {
-      let holidays = byYear.get(date.year);
-      if (!holidays) {
-        holidays = rules(date.year);
-        byYear.set(date.year, holidays);
-      }
-      return holidays.get(toEpochDay(date));
-    },
+    holidayName: (date) => forYear(date.year).names.get(toEpochDay(date)),
+    weekdayHolidays: (year) => forYear(year).weekdays,
   };
 }
 
 const CALENDARS: ReadonlyMap<string, BusinessCalendar> = new Map(
   [
-    { id: 'none', name: 'Weekends only', holidayName: () => undefined } satisfies BusinessCalendar,
+    { id: 'none', name: 'Weekends only', holidayName: () => undefined, weekdayHolidays: () => [] } satisfies BusinessCalendar,
     ruleCalendar('us', 'US federal holidays', usFederalHolidays),
   ].map((calendar) => [calendar.id, calendar]),
 );
@@ -105,26 +111,75 @@ export function isBusinessDay(calendar: BusinessCalendar, date: PlainDate): bool
   return isoWeekday(date) < SATURDAY && calendar.holidayName(date) === undefined;
 }
 
+/** ISO weekday (Monday = 1 ... Sunday = 7) of an epoch day. */
+function weekdayOfEpochDay(day: number): number {
+  return ((((day + 3) % 7) + 7) % 7) + 1;
+}
+
+/**
+ * Moves `count` Monday-Friday days from `day` (negative moves backwards),
+ * never counting the start. O(1): whole weeks are skipped arithmetically.
+ */
+function addWeekdays(day: number, count: number): number {
+  let weekday = weekdayOfEpochDay(day);
+  if (count > 0) {
+    // From a weekend, the next weekday is the same as from that Friday.
+    if (weekday > 5) {
+      day -= weekday - 5;
+      weekday = 5;
+    }
+    const position = weekday - 1 + count; // counted from that week's Monday
+    return day - (weekday - 1) + Math.floor(position / 5) * 7 + (position % 5);
+  }
+  // From a weekend, the previous weekday is the same as from that Monday.
+  if (weekday > 5) {
+    day += 8 - weekday;
+    weekday = 1;
+  }
+  const position = 5 - weekday - count; // counted back from that week's Friday
+  return day + (5 - weekday) - Math.floor(position / 5) * 7 - (position % 5);
+}
+
+/** Weekday holidays in the epoch-day interval (after, upTo]. */
+function weekdayHolidaysIn(calendar: BusinessCalendar, after: number, upTo: number): number {
+  if (upTo <= after) return 0;
+  let count = 0;
+  for (let year = fromEpochDay(after + 1).year, last = fromEpochDay(upTo).year; year <= last; year += 1) {
+    for (const day of calendar.weekdayHolidays(year)) if (day > after && day <= upTo) count += 1;
+  }
+  return count;
+}
+
 /**
  * Steps `count` business days from `date` (negative steps backwards).
  * The start date itself is never counted, and a count of 0 returns it
  * unchanged even when it is not a business day.
+ *
+ * Each pass jumps the remaining distance in weekdays, then counts the
+ * holidays it jumped over; those become the next pass's distance. Cost
+ * grows with the holidays crossed, not with `count`.
  */
 export function addBusinessDays(calendar: BusinessCalendar, date: PlainDate, count: number): PlainDate {
-  const step = count < 0 ? -1 : 1;
-  let current = date;
+  const forward = count > 0;
+  let day = toEpochDay(date);
   for (let remaining = Math.abs(count); remaining > 0; ) {
-    current = addDays(current, step);
-    if (isBusinessDay(calendar, current)) remaining -= 1;
+    const target = addWeekdays(day, forward ? remaining : -remaining);
+    // Holidays only push further out, so a target past the range is final.
+    assertInRange(fromEpochDay(target));
+    remaining = forward ? weekdayHolidaysIn(calendar, day, target) : weekdayHolidaysIn(calendar, target - 1, day - 1);
+    day = target;
   }
-  return current;
+  return count === 0 ? date : fromEpochDay(day);
 }
 
 /** Business days in the half-open interval [start, end). Requires start <= end. */
 export function countBusinessDays(calendar: BusinessCalendar, start: PlainDate, end: PlainDate): number {
-  let count = 0;
-  for (let day = toEpochDay(start), last = toEpochDay(end); day < last; day += 1) {
-    if (isBusinessDay(calendar, fromEpochDay(day))) count += 1;
+  const first = toEpochDay(start);
+  const last = toEpochDay(end);
+  const span = last - first;
+  let weekdays = Math.floor(span / 7) * 5;
+  for (let day = first + span - (span % 7); day < last; day += 1) {
+    if (weekdayOfEpochDay(day) < SATURDAY) weekdays += 1;
   }
-  return count;
+  return weekdays - weekdayHolidaysIn(calendar, first - 1, last - 1);
 }
