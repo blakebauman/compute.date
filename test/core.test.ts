@@ -260,3 +260,92 @@ describe('expressions', () => {
     assert.throws(() => resolveInstant('today..tomorrow'), ComputeError);
   });
 });
+
+describe('business-day arithmetic matches day-by-day stepping', () => {
+  /** The original O(n) definitions, kept as the oracle. */
+  const naiveAdd = (calendar: ReturnType<typeof getCalendar>, start: number, count: number): number => {
+    const step = count < 0 ? -1 : 1;
+    let day = start;
+    for (let remaining = Math.abs(count); remaining > 0; ) {
+      day += step;
+      const date = fromEpochDay(day);
+      if (isoWeekday(date) < 6 && calendar.holidayName(date) === undefined) remaining -= 1;
+    }
+    return day;
+  };
+  const naiveCount = (calendar: ReturnType<typeof getCalendar>, start: number, end: number): number => {
+    let count = 0;
+    for (let day = start; day < end; day += 1) {
+      const date = fromEpochDay(day);
+      if (isoWeekday(date) < 6 && calendar.holidayName(date) === undefined) count += 1;
+    }
+    return count;
+  };
+  // Deterministic pseudo-random sequence (LCG) so failures are reproducible.
+  let seed = 42;
+  const random = (limit: number): number => {
+    seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648;
+    return seed % limit;
+  };
+
+  for (const id of ['none', 'us']) {
+    const calendar = getCalendar(id);
+    test(`${id}: 3,000 random starts and counts, both directions`, () => {
+      const base = toEpochDay({ year: 2000, month: 1, day: 1 });
+      for (let i = 0; i < 3_000; i += 1) {
+        const start = base + random(30_000);
+        const count = (random(2) ? 1 : -1) * (random(4) === 0 ? random(3_000) : random(40));
+        const expected = count === 0 ? start : naiveAdd(calendar, start, count);
+        const actual = toEpochDay(addBusinessDays(calendar, fromEpochDay(start), count));
+        assert.equal(actual, expected, `${id} ${JSON.stringify(fromEpochDay(start))} ${count}`);
+      }
+    });
+
+    test(`${id}: 500 random range counts`, () => {
+      const base = toEpochDay({ year: 2010, month: 1, day: 1 });
+      for (let i = 0; i < 500; i += 1) {
+        const start = base + random(10_000);
+        const end = start + random(2_000);
+        assert.equal(countBusinessDays(calendar, fromEpochDay(start), fromEpochDay(end)), naiveCount(calendar, start, end));
+      }
+    });
+  }
+
+  test('the expression that used to take ~400 ms is now cheap', () => {
+    const expression = `2026-01-01${'+99999bd-99999bd'.repeat(11)}`;
+    const started = performance.now();
+    compute(expression, { now: NOW, calendar: 'us' });
+    assert.ok(performance.now() - started < 50, 'took too long');
+  });
+
+  test('a business-day offset past the supported years is a range error', () => {
+    assert.throws(() => compute('9999-12-01+30bd', { now: NOW }), (error: unknown) => error instanceof ComputeError && error.code === 'range');
+    assert.throws(() => compute('1583-01-10-30bd', { now: NOW }), (error: unknown) => error instanceof ComputeError && error.code === 'range');
+  });
+});
+
+describe('range boundaries and mixed zones', () => {
+  test('date-times on the first and last supported days are accepted', () => {
+    assert.equal(value('1583-01-01T00:00@Asia/Tokyo'), '1583-01-01T00:00:00+09:18:59');
+    assert.equal(value('9999-12-31T23:00@Pacific/Kiritimati'), '9999-12-31T23:00:00+14:00');
+  });
+
+  test('a date-time shown outside the supported years is a range error', () => {
+    for (const expression of ['1583-01-01T00:00Z-1s', '9999-12-31T23:59:59Z+1s']) {
+      assert.throws(() => compute(expression, { now: NOW }), (error: unknown) => error instanceof ComputeError && error.code === 'range');
+    }
+    assert.throws(
+      () => compute('1583-01-01T00:00Z', { now: NOW, outputZone: 'America/New_York' }),
+      (error: unknown) => error instanceof ComputeError && error.code === 'range',
+    );
+  });
+
+  test('a date range whose ends are in different zones is measured exactly', () => {
+    const result = compute('2026-12-12..2026-12-13@Pacific/Kiritimati', { now: NOW });
+    assert.equal(result.kind, 'duration');
+    if (result.kind !== 'duration') return;
+    assert.equal(result.basis, 'exact');
+    assert.equal(result.value, 'PT10H'); // midnight UTC to midnight UTC+14 the next day
+    assert.equal(result.businessDays, null);
+  });
+});

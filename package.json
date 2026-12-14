@@ -1,26 +1,32 @@
 {
-	"name": "compute-date",
-	"version": "1.0.0",
-	"private": true,
-	"type": "module",
-	"description": "Date math as a URL, an MCP server, and a webhook scheduler. Runs on Cloudflare Workers.",
-	"scripts": {
-		"dev": "wrangler dev",
-		"start": "wrangler dev",
-		"deploy": "wrangler deploy",
-		"test": "tsx --test test/*.test.ts",
-		"types": "wrangler types",
-		"cf-typegen": "wrangler types",
-		"typecheck": "wrangler types && tsc --noEmit && tsc --noEmit -p test"
-	},
-	"dependencies": {
-		"@modelcontextprotocol/server": "^2.5.0",
-		"zod": "^4.6.7"
-	},
-	"devDependencies": {
-		"@types/node": "^26.6.12",
-		"tsx": "^4.23.15",
-		"typescript": "^7.0.2",
-		"wrangler": "^4.173.1"
-	}
+  "name": "compute-date",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Date math as a URL, an MCP server, and a webhook scheduler. Runs on Cloudflare Workers.",
+  "scripts": {
+    "dev": "wrangler dev",
+    "start": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "test": "pnpm run test:unit && pnpm run test:workers",
+    "types": "wrangler types",
+    "cf-typegen": "wrangler types",
+    "typecheck": "wrangler types && tsc --noEmit && tsc --noEmit -p test && tsc --noEmit -p test-workers",
+    "test:unit": "tsx --test test/*.test.ts",
+    "test:workers": "vitest run"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/server": "^2.5.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "^1.11.3",
+    "@msw/cloudflare": "^0.2.0",
+    "@types/node": "^26.6.12",
+    "msw": "^3.0.10",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2",
+    "wrangler": "^4.173.1"
+  }
 }

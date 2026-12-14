@@ -11,11 +11,10 @@ import * as z from 'zod/v4';
 import { CALENDAR_IDS, ComputeError, compute, normalize } from './core';
 import type { AppEnv } from './env';
 import { errorExcerpt } from './http/render';
-import { authorize } from './schedule/auth';
-import { cancelSchedule, createSchedule, getSchedule } from './schedule/service';
+import { logEvent } from './observability';
+import { type Principal, SCOPES, type Scope, authenticate } from './schedule/auth';
+import { MAX_IDEMPOTENCY_KEY_LENGTH, cancelSchedule, createSchedule, getSchedule } from './schedule/service';
 import { ScheduleError } from './schedule/target';
-
-const SCHEDULE_SCOPE = 'schedule';
 
 const EXPRESSION_GUIDE = `Expression grammar (whitespace is ignored):
   point  := anchor, then any number of offsets, with an optional @zone
@@ -41,17 +40,25 @@ function structured(value: object): CallToolResult {
   return { ...text(JSON.stringify(value, null, 2)), structuredContent: { ...value } };
 }
 
-/** Turns expected failures into tool errors the model can read and correct. */
-async function guarded(run: () => Promise<CallToolResult> | CallToolResult): Promise<CallToolResult> {
+const INTERNAL_ERROR = 'Internal error. Please try again later.';
+
+/**
+ * Turns expected failures into tool errors the model can read and correct.
+ * Anything else is logged and reported generically, so internal details
+ * (binding names, stack traces) never reach the caller.
+ */
+async function guarded(env: AppEnv, tool: string, run: () => Promise<CallToolResult> | CallToolResult): Promise<CallToolResult> {
   try {
     return await run();
   } catch (error) {
     if (error instanceof ScheduleError || error instanceof ComputeError) return failure(error.message);
-    throw error;
+    logEvent(env, 'mcp_tool_error', { tool, detail: error instanceof Error ? error.stack ?? error.message : String(error) }, 'error');
+    return failure(INTERNAL_ERROR);
   }
 }
 
-function buildServer(env: AppEnv, canSchedule: boolean): McpServer {
+/** Builds the server for one request. Scheduling tools exist only for a key with the matching scope. */
+function buildServer(env: AppEnv, principal: Principal | undefined): McpServer {
   const server = new McpServer({ name: 'compute.date', version: '1.0.0' });
 
   server.registerTool(
@@ -76,40 +83,51 @@ function buildServer(env: AppEnv, canSchedule: boolean): McpServer {
       }),
       annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
     },
-    ({ expression, timezone, calendar, output_timezone }) => {
-      try {
-        return structured(compute(expression, { zone: timezone, calendar, outputZone: output_timezone }));
-      } catch (error) {
-        if (!(error instanceof ComputeError)) throw error;
-        return failure(`${error.message}\n\n${errorExcerpt(normalize(expression), error)}`);
-      }
-    },
+    ({ expression, timezone, calendar, output_timezone }) =>
+      guarded(env, 'compute_date', () => {
+        try {
+          return structured(compute(expression, { zone: timezone, calendar, outputZone: output_timezone }));
+        } catch (error) {
+          if (!(error instanceof ComputeError)) throw error;
+          return failure(`${error.message}\n\n${errorExcerpt(normalize(expression), error)}`);
+        }
+      }),
   );
 
-  const requireScheduling = (): CallToolResult | undefined =>
-    canSchedule ? undefined : failure('Scheduling requires an "Authorization: Bearer <token>" header on the MCP connection.');
+  if (!principal) return server;
+  const can = (scope: Scope): boolean => principal.scopes.has(scope);
 
-  server.registerTool(
+  if (can('schedule:write')) server.registerTool(
     'schedule_webhook',
     {
       title: 'Schedule a webhook',
       description:
         'Schedules an HTTPS POST to a URL at a future moment (at most 366 days ahead). The request body is ' +
         'JSON: { id, scheduledFor, attempt, payload }. Deliveries are signed, retried up to 5 times, and ' +
-        'at-least-once. Returns the schedule id needed to check or cancel it.',
+        'at-least-once. Returns the schedule id needed to check or cancel it. Pass idempotency_key to make ' +
+        'retrying this call safe: a repeat with the same key returns the original schedule.',
       inputSchema: z.object({
         at: z.string().min(1).max(200).describe('When to fire, as a compute.date expression naming one moment, e.g. "tomorrow+9h@America/Phoenix"'),
         url: z.string().describe('Public https:// URL to POST to'),
         payload: z.unknown().optional().describe('Any JSON value to include in the delivery (64 KB max)'),
         timezone: z.string().optional().describe('IANA zone for "at" when it has no @zone. Defaults to UTC.'),
+        idempotency_key: z
+          .string()
+          .min(1)
+          .max(MAX_IDEMPOTENCY_KEY_LENGTH)
+          .optional()
+          .describe('Optional client-chosen key; repeating a call with the same key returns the original schedule'),
       }),
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     },
-    ({ at, url, payload, timezone }) =>
-      guarded(async () => requireScheduling() ?? structured(await createSchedule(env, { at, url, payload, zone: timezone }))),
+    ({ at, url, payload, timezone, idempotency_key }) =>
+      guarded(env, 'schedule_webhook', async () => {
+        const { schedule } = await createSchedule(env, principal, { at, url, payload, zone: timezone, idempotencyKey: idempotency_key });
+        return structured(schedule);
+      }),
   );
 
-  server.registerTool(
+  if (can('schedule:read')) server.registerTool(
     'get_schedule',
     {
       title: 'Get a scheduled webhook',
@@ -117,10 +135,10 @@ function buildServer(env: AppEnv, canSchedule: boolean): McpServer {
       inputSchema: z.object({ id: z.string().describe('The id returned by schedule_webhook') }),
       annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
     },
-    ({ id }) => guarded(async () => requireScheduling() ?? structured(await getSchedule(env, id))),
+    ({ id }) => guarded(env, 'get_schedule', async () => structured(await getSchedule(env, principal, id))),
   );
 
-  server.registerTool(
+  if (can('schedule:write')) server.registerTool(
     'cancel_schedule',
     {
       title: 'Cancel a scheduled webhook',
@@ -128,33 +146,98 @@ function buildServer(env: AppEnv, canSchedule: boolean): McpServer {
       inputSchema: z.object({ id: z.string().describe('The id returned by schedule_webhook') }),
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     },
-    ({ id }) => guarded(async () => requireScheduling() ?? structured(await cancelSchedule(env, id))),
+    ({ id }) => guarded(env, 'cancel_schedule', async () => structured(await cancelSchedule(env, principal, id))),
   );
 
   return server;
 }
 
+const CORS_ALLOW_HEADERS = 'authorization, content-type, accept, mcp-protocol-version, mcp-session-id, last-event-id';
+const CORS_EXPOSE_HEADERS = 'mcp-session-id, mcp-protocol-version';
+
+function allowedOrigins(env: AppEnv): string[] | undefined {
+  const list = env.MCP_ALLOWED_ORIGINS?.split(',').map((origin) => origin.trim()).filter(Boolean);
+  return list?.length ? list : undefined;
+}
+
+function withCors(response: Response, origin: string): Response {
+  const result = new Response(response.body, response);
+  result.headers.set('access-control-allow-origin', origin);
+  result.headers.set('access-control-expose-headers', CORS_EXPOSE_HEADERS);
+  if (origin !== '*') result.headers.append('vary', 'Origin');
+  return result;
+}
+
+const jsonError = (status: number, message: string, headers: Record<string, string> = {}): Response =>
+  Response.json({ error: { message } }, { status, headers: { 'cache-control': 'no-store', ...headers } });
+
 /**
- * Serves `/mcp`. `compute_date` is open to everyone; the scheduling tools
- * work only when the connection carries the scheduler bearer token.
+ * Serves `/mcp`. `compute_date` is open to everyone; the scheduling tools are
+ * listed only when the connection carries an API key with the matching scope.
  *
- * No Origin check is needed here: the open tool is read-only and public, and
- * the privileged tools are gated by a bearer token, which a browser does not
- * attach on its own (unlike a cookie).
+ * Browser clients are allowed through CORS. A bearer token is not attached by
+ * a browser on its own (unlike a cookie), so cross-origin calls cannot borrow
+ * a user's access; MCP_ALLOWED_ORIGINS narrows this to named origins anyway.
  */
 export function createMcpEndpoint(env: AppEnv): (request: Request) => Promise<Response> {
   const handler = createMcpHandler(
-    (context) => buildServer(env, context.authInfo?.scopes.includes(SCHEDULE_SCOPE) ?? false),
+    (context) => {
+      const auth = context.authInfo;
+      const principal: Principal | undefined = auth
+        ? {
+            keyId: auth.clientId,
+            tenant: String(auth.extra?.tenant ?? auth.clientId),
+            scopes: new Set(auth.scopes.filter((scope): scope is Scope => SCOPES.includes(scope as Scope))),
+          }
+        : undefined;
+      return buildServer(env, principal);
+    },
     // Every tool answers in one shot, so a single JSON body beats an SSE stream.
     { responseMode: 'json' },
   );
 
   return async (request) => {
-    const authorized = (await authorize(request, env.SCHEDULER_TOKEN)) === 'authorized';
-    return handler.fetch(
+    const origin = request.headers.get('origin');
+    const allowList = allowedOrigins(env);
+    if (origin && allowList && !allowList.includes(origin)) return jsonError(403, 'origin not allowed');
+    const corsOrigin = origin && allowList ? origin : '*';
+
+    if (request.method === 'OPTIONS') {
+      return withCors(
+        new Response(null, {
+          status: 204,
+          headers: {
+            'access-control-allow-methods': 'GET, POST, DELETE, OPTIONS',
+            'access-control-allow-headers': CORS_ALLOW_HEADERS,
+            'access-control-max-age': '86400',
+          },
+        }),
+        corsOrigin,
+      );
+    }
+
+    const authentication = await authenticate(request, env);
+    if (authentication.status === 'denied' && request.headers.has('authorization')) {
+      // A wrong key is an error, not a silent downgrade to the public tools.
+      logEvent(env, 'auth_denied', { surface: 'mcp', ip: request.headers.get('cf-connecting-ip') });
+      return withCors(jsonError(401, 'invalid bearer token', { 'www-authenticate': 'Bearer realm="compute.date"' }), corsOrigin);
+    }
+    const principal = authentication.status === 'authenticated' ? authentication.principal : undefined;
+
+    const limiter = principal ? env.RATE_LIMIT_SCHEDULER : env.RATE_LIMIT_PUBLIC;
+    const limitKey = principal ? principal.keyId : (request.headers.get('cf-connecting-ip') ?? 'unknown');
+    if (limiter && !(await limiter.limit({ key: limitKey })).success) {
+      logEvent(env, 'rate_limited', { surface: 'mcp', keyId: principal?.keyId });
+      return withCors(jsonError(429, 'too many requests; slow down', { 'retry-after': '60' }), corsOrigin);
+    }
+
+    const response = await handler.fetch(
       request,
-      // Tools only need the scope, so the secret itself is not passed along.
-      authorized ? { authInfo: { token: '', clientId: 'owner', scopes: [SCHEDULE_SCOPE] } } : undefined,
+      // Tools need only the key id and scopes, so the secret itself is not passed along.
+      principal
+        ? { authInfo: { token: '', clientId: principal.keyId, scopes: [...principal.scopes], extra: { tenant: principal.tenant } } }
+        : undefined,
     );
+    return withCors(response, corsOrigin);
   };
 }

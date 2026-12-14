@@ -114,7 +114,8 @@ export function handleComputeRequest(request: Request, options: ComputeHandlerOp
     if (format === 'html') return respond(renderHomePage(), 'html', 200, staticCache);
     return respond(renderUsageText(url.origin), 'text', 200, staticCache);
   }
-  if (url.pathname === '/robots.txt') return respond('User-agent: *\nAllow: /\n', 'text', 200, staticCache);
+  // Every expression is its own URL, so crawlers would never finish; only the home page is indexable.
+  if (url.pathname === '/robots.txt') return respond('User-agent: *\nAllow: /$\nDisallow: /\n', 'text', 200, staticCache);
   if (url.pathname === '/favicon.ico') return new Response(null, { status: 204, headers: { 'cache-control': staticCache } });
 
   let expression = url.pathname.slice(1);
